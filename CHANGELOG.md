@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] — 2026-12-14
+
+### Added
+
+- Review action in the thread header and Review tab in the thread's side
+  panel: the thread's diff with an explanation beside each block of changes.
+- Explanations written by a hidden fork of the thread, which reads the diff
+  file by file.
+- One stored review per thread, a notice when the code changed after the
+  generation, and regeneration on request.
+- Quoting a selection from the diff or an explanation into the thread's
+  composer.
