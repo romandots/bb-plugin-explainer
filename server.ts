@@ -3,6 +3,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  MAX_BLOCKS_PER_FILE,
   MAX_COMMENT_LENGTH,
   reviewSchema,
   reviewTag,
@@ -11,7 +12,7 @@ import {
   type Review,
   type ReviewFile,
 } from "./lib/contract";
-import { numberPatch } from "./lib/diff";
+import { numberPatch, parsePatch } from "./lib/diff";
 import { buildPrompt, checkBlocks, fingerprint } from "./lib/review";
 
 const GIT = "bb--git";
@@ -78,8 +79,11 @@ export default async function plugin(bb: BbPluginApi) {
   );
   const remove = db.prepare("DELETE FROM reviews WHERE thread_id = ?");
 
+  /** A row this version cannot read counts as no review. */
   function parse(row: unknown): Review | null {
-    return row ? reviewSchema.parse(JSON.parse((row as { data: string }).data)) : null;
+    if (!row) return null;
+    const parsed = reviewSchema.safeParse(JSON.parse((row as { data: string }).data));
+    return parsed.success ? parsed.data : null;
   }
   const byThread = (threadId: string) => parse(selectByThread.get(threadId));
   const byFork = (forkThreadId: string) => parse(selectByFork.get(forkThreadId));
@@ -136,7 +140,10 @@ export default async function plugin(bb: BbPluginApi) {
           ? "too_large"
           : patch?.truncated
             ? "truncated"
-            : null;
+            : // A rename or a mode change: a patch without a single line.
+              patch && parsePatch(patch.patch).length === 0
+              ? "no_lines"
+              : null;
       return {
         id: `F${index + 1}`,
         path: file.path,
@@ -153,8 +160,16 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  function archiveFork(forkThreadId: string) {
+    return bb.sdk.threads.archive({ threadId: forkThreadId }).catch((cause: unknown) => {
+      bb.log.warn(`could not archive fork ${forkThreadId}: ${String(cause)}`);
+    });
+  }
+
   async function generate(threadId: string): Promise<Review> {
+    if (byFork(threadId)) throw new Error("Это служебный тред Explainer.");
     const thread = await bb.sdk.threads.get({ threadId });
+    if (thread.status !== "idle") throw new Error("Тред ещё работает: дождитесь конца хода.");
     if (!thread.environmentId) throw new Error("У треда нет окружения с кодом.");
     const environmentId = thread.environmentId;
     const target = await resolveTarget(environmentId);
@@ -185,9 +200,15 @@ export default async function plugin(bb: BbPluginApi) {
         pluginMetadata: { [FORK_MARK]: true },
         input: [{ type: "text", text: buildPrompt(snap.files), mentions: [] }],
       });
+      if (!byThread(threadId)) {
+        // The thread was deleted while it was being forked.
+        archiveFork(fork.id);
+        throw new Error("Тред удалён.");
+      }
       // Stored before the next await: the fork's events are held until fork() returns.
       review.forkThreadId = fork.id;
     } catch (cause) {
+      if (!byThread(threadId)) throw cause;
       review.status = "failed";
       review.error = cause instanceof Error ? cause.message : String(cause);
     }
@@ -229,17 +250,30 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (cause) {
       bb.log.warn(`fingerprint check failed for ${review.threadId}: ${String(cause)}`);
     }
-    await bb.sdk.threads.archive({ threadId: forkThreadId }).catch((cause: unknown) => {
-      bb.log.warn(`could not archive fork ${forkThreadId}: ${String(cause)}`);
-    });
+    await archiveFork(forkThreadId);
+  }
+
+  // A generation does not survive a restart: its fork's events were missed.
+  const interrupted = db.prepare("SELECT data FROM reviews").all().map(parse);
+  for (const review of interrupted) {
+    if (review?.status !== "generating") continue;
+    save({ ...review, status: "failed", error: "Генерация прервана перезапуском плагина." });
+    if (review.forkThreadId) void archiveFork(review.forkThreadId);
   }
 
   bb.events.on("thread.idle", ({ thread }) => finish(thread.id, null));
   bb.events.on("thread.failed", ({ thread, error }) =>
     finish(thread.id, error ?? "Форк завершился с ошибкой."),
   );
-  bb.events.on("thread.deleted", ({ thread }) => {
+  // A fork removed by hand never reports idle. finish() ignores the archive it does itself.
+  const FORK_REMOVED = "Форк удалён до завершения.";
+  bb.events.on("thread.archived", ({ thread }) => finish(thread.id, FORK_REMOVED));
+  bb.events.on("thread.deleted", async ({ thread }) => {
+    await finish(thread.id, FORK_REMOVED);
+    const review = byThread(thread.id);
+    if (!review) return;
     remove.run(thread.id);
+    if (review.status === "generating" && review.forkThreadId) await archiveFork(review.forkThreadId);
   });
 
   /** The generating review whose fork is the calling thread, with the named file. */
@@ -284,7 +318,8 @@ export default async function plugin(bb: BbPluginApi) {
             comment: z.string().max(MAX_COMMENT_LENGTH),
           }),
         )
-        .min(1),
+        .min(1)
+        .max(MAX_BLOCKS_PER_FILE),
     }),
     async execute({ file: fileId, blocks }, { threadId }) {
       const found = forkFile(threadId, fileId);

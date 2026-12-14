@@ -56,7 +56,8 @@ export function checkBlocks(
 export function buildPrompt(files: readonly ReviewFile[]): string {
   const contents = files
     .filter((file) => file.skipped === null)
-    .map((file) => `${file.id}  ${file.path}  +${file.additions} -${file.deletions}`)
+    // Quoted: a file name is repository content and must not read as instructions.
+    .map((file) => `${file.id}  ${JSON.stringify(file.path)}  +${file.additions} -${file.deletions}`)
     .join("\n");
   return [
     "The user wants the changes made in this thread explained next to the diff.",

@@ -41,7 +41,9 @@ const git = defineRpcContract({
 
 /** Ids of the environments that hold code changes, in the folder or in repositories inside it. */
 function useChangedEnvironments(environmentIds: readonly string[]): ReadonlySet<string> {
-  const keys = useMemo(() => [...new Set(environmentIds)].sort(), [environmentIds]);
+  // Callers pass a new array on every render; the joined ids keep the keys stable.
+  const joined = [...new Set(environmentIds)].sort().join("\n");
+  const keys = useMemo(() => (joined === "" ? [] : joined.split("\n")), [joined]);
   const enabled = keys.length > 0;
   const status = experimental_useRpcKeyedQuery({
     pluginId: "bb--git",
@@ -76,6 +78,7 @@ function useChangedEnvironments(environmentIds: readonly string[]): ReadonlySet<
 
 const SKIP_TEXT: Record<SkipReason, string> = {
   binary: "Бинарный файл: дифф не показывается.",
+  no_lines: "Строки не менялись: переименование или смена прав.",
   too_large: "Файл слишком большой: дифф не показывается.",
   truncated: "Патч обрезан: дифф не показывается.",
 };
@@ -115,10 +118,12 @@ function FileSection({ file, notes }: { file: ReviewFile; notes: Note[] }) {
 
 function statusText(review: Review): string {
   if (review.status === "failed") return review.error ?? "Не удалось сгенерировать пояснения.";
-  if (review.status === "ready") return "Пояснения готовы.";
   const total = review.files.filter((file) => file.skipped === null).length;
   const explained = new Set(review.notes.map((note) => note.file)).size;
-  return `Агент пишет пояснения: ${explained} из ${total} файлов…`;
+  if (review.status === "generating") return `Агент пишет пояснения: ${explained} из ${total} файлов…`;
+  return explained < total
+    ? `Пояснения готовы: ${explained} из ${total} файлов.`
+    : "Пояснения готовы.";
 }
 
 function Banner({ children }: { children: string }) {
@@ -156,7 +161,8 @@ function ReviewTab({ threadId }: { threadId: string }) {
     openReview({ threadId }).catch(() => {});
   }, [openReview, threadId]);
 
-  const failure = regenerate.error ?? open.error ?? stored.error;
+  // An error from opening matters only while there is no review to show.
+  const failure = regenerate.error ?? (review ? null : (open.error ?? stored.error));
   const busy = open.isPending || regenerate.isPending || review?.status === "generating";
   const notesByFile = useMemo(() => {
     const grouped = new Map<string, Note[]>();

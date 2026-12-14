@@ -62,3 +62,18 @@ describe("anchorOf", () => {
     expect(anchorOf(addition)).toEqual({ side: "new", line: 11 });
   });
 });
+
+describe("numbering parity", () => {
+  it.each([
+    ["crlf", "@@ -1,2 +1,2 @@\r\n keep\r\n-old\r\n+new\r\n"],
+    ["marker-like content", "@@ -1,3 +1,3 @@\n ctx\n--- removed sql comment\n+++ added marker\n ctx\n"],
+    ["zero-count header", "@@ -0,0 +1,2 @@\n+first\n+second\n"],
+    ["rename only", "rename from a\nrename to b\n"],
+  ])("numberPatch numbers exactly the lines parsePatch returns: %s", (_name, patch) => {
+    const numbered = numberPatch(patch)
+      .split("\n")
+      .filter((line) => /^\s*\d+ \|/.test(line));
+    expect(numbered).toHaveLength(parsePatch(patch).length);
+    expect(numbered.map((line) => Number(line.split("|")[0]))).toEqual(parsePatch(patch).map((line) => line.n));
+  });
+});

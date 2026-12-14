@@ -3,19 +3,19 @@ import {
   experimental_appendQuoteToDraft as appendQuoteToDraft,
   useComposer,
 } from "@get-bb/plugin-sdk/app";
+import { codeReference, type Spot } from "../lib/quote";
 
 /** The diff line and file under a mouse event, read through the host Diff's shadow root. */
-interface Spot {
-  file: string | null;
-  line: number | null;
-}
-
 function spotOf(event: MouseEvent): Spot {
-  let line: number | null = null;
+  let line: Spot["line"] = null;
   for (const node of event.composedPath()) {
     if (!(node instanceof HTMLElement)) continue;
-    if (line === null && node.hasAttribute("data-line-type")) {
-      line = Number(node.getAttribute("data-line"));
+    const type = node.getAttribute("data-line-type");
+    if (line === null && type !== null) {
+      line = {
+        number: Number(node.getAttribute("data-line")),
+        side: type === "change-deletion" ? "old" : "new",
+      };
     }
     const file = node.getAttribute("data-explainer-file");
     if (file !== null) return { file, line };
@@ -23,23 +23,15 @@ function spotOf(event: MouseEvent): Spot {
   return { file: null, line: null };
 }
 
-/** `path:from-to` when the selection started and ended on lines of one file's diff. */
-export function codeReference(start: Spot, end: Spot): string | null {
-  if (start.file === null || start.file !== end.file) return null;
-  if (start.line === null || end.line === null) return null;
-  const from = Math.min(start.line, end.line);
-  const to = Math.max(start.line, end.line);
-  return from === to ? `${start.file}:${from}` : `${start.file}:${from}-${to}`;
-}
-
 /**
- * Shows "В чат" next to a mouse selection inside `scope`. The click appends
- * the selection to the thread composer's draft as a quote, as bb's own Add to
- * chat does, and focuses the composer.
+ * Shows "В чат" next to a mouse selection made inside `scope`. The click
+ * appends the selection to the thread composer's draft as a quote, as bb's own
+ * Add to chat does, and focuses the composer.
  */
 export function QuoteSelection({ scope }: { scope: RefObject<HTMLElement | null> }) {
   const composer = useComposer();
-  const start = useRef<Spot>({ file: null, line: null });
+  // Where the current drag started; null when it did not start inside the scope.
+  const start = useRef<Spot | null>(null);
   const [quote, setQuote] = useState<{ text: string; x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -55,9 +47,12 @@ export function QuoteSelection({ scope }: { scope: RefObject<HTMLElement | null>
     }
     function onMouseUp(event: MouseEvent) {
       if (isButton(event)) return;
+      const from = start.current;
+      start.current = null;
+      if (from === null) return;
       const selected = document.getSelection()?.toString().trim() ?? "";
       if (selected === "") return;
-      const reference = codeReference(start.current, spotOf(event));
+      const reference = codeReference(from, spotOf(event));
       setQuote({
         text: reference ? `${reference}\n${selected}` : selected,
         x: event.clientX,

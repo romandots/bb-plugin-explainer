@@ -44,14 +44,21 @@ explanations always match the diff on screen.
 - The folder only contains repositories: their uncommitted changes. The Git
   plugin offers no branch comparison there.
 
-Binary files, files too large for the Git plugin and truncated patches are
-listed without a diff and are not explained.
+Binary files, files too large for the Git plugin, truncated patches and
+changes without lines (a rename, a mode change) are listed without a diff and
+are not explained.
+
+A generation does not survive a plugin or bb restart: the review is marked
+failed and can be regenerated.
 
 ## Limits
 
 - The fork cannot be made read-only. It is told not to edit files; after it
   finishes, the plugin compares the diff with the snapshot and shows a
   warning if the working tree changed.
+- The diff snapshot, including any secret that sits in an uncommitted file,
+  is stored in the plugin's database until the thread is deleted, and is read
+  by the fork's model.
 - The fork spends the thread agent's usage: the thread's context plus the
   diffs it reads. A diff larger than one agent's context fails the review.
 - Note placement reads the host diff's rendered markup, which is not an SDK

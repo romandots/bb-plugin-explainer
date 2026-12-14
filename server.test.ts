@@ -12,7 +12,10 @@ const PATCH = "@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n tail\n";
 interface GitState {
   status: unknown;
   revision: string;
-  files: { path: string; binary?: boolean; loadMode?: string }[];
+  files: { path: string; binary?: boolean; loadMode?: string; patch?: string }[];
+  /** Runs inside threads.fork, before it returns. */
+  onFork?: () => Promise<void> | void;
+  threadStatus?: "idle" | "active";
 }
 
 async function setup(overrides: Partial<GitState> = {}) {
@@ -33,9 +36,14 @@ async function setup(overrides: Partial<GitState> = {}) {
     sdk: {
       threads: {
         get: async ({ threadId }: { threadId: string }) =>
-          makeThreadResponse({ id: threadId, environmentId: threadId === "no-env" ? null : "env1" }),
+          makeThreadResponse({
+            id: threadId,
+            environmentId: threadId === "no-env" ? null : "env1",
+            status: gitState.threadStatus ?? "idle",
+          }),
         fork: async (args: Record<string, unknown>) => {
           forks.push(args);
+          await gitState.onFork?.();
           return makeThreadResponse({ id: `fork${forks.length}` });
         },
         archive: async ({ threadId }: { threadId: string }) => {
@@ -66,7 +74,14 @@ async function setup(overrides: Partial<GitState> = {}) {
             return Object.fromEntries(
               (input.keys as string[]).map((key) => [
                 key,
-                { outcome: "available", patch: { path: JSON.parse(key)[3], patch: PATCH, truncated: false } },
+                {
+                  outcome: "available",
+                  patch: {
+                    path: JSON.parse(key)[3],
+                    patch: gitState.files.find((file) => file.path === JSON.parse(key)[3])?.patch ?? PATCH,
+                    truncated: false,
+                  },
+                },
               ]),
             );
           }
@@ -76,13 +91,14 @@ async function setup(overrides: Partial<GitState> = {}) {
     },
   });
   await plugin(bb);
+  const reload = () => harness.lifecycle.reload(plugin);
   const rpc = async (method: string, threadId = "t1") =>
     (await harness.callRpc(method, { threadId })) as { review: Review; fresh?: boolean };
   const tool = (name: string, input: unknown, threadId: string) =>
     harness.callAgentTool(name, input, { threadId });
   const text = (result: Awaited<ReturnType<typeof tool>>) =>
     typeof result === "string" ? result : result.content.map((part) => ("text" in part ? part.text : "")).join("");
-  return { harness, gitState, forks, archived, gitCalls, rpc, tool, text };
+  return { harness, gitState, forks, archived, gitCalls, rpc, tool, text, reload };
 }
 
 describe("review_open", () => {
@@ -105,7 +121,7 @@ describe("review_open", () => {
       pluginMetadata: { explainerFork: true },
     });
     const prompt = (forks[0].input as { text: string }[])[0].text;
-    expect(prompt).toContain("F1  src/a.php");
+    expect(prompt).toContain('F1  "src/a.php"');
     expect(prompt).not.toContain("logo.png");
     // Only the explainable file's patch is loaded.
     const patchCall = gitCalls.find((call) => call.method === "patches");
@@ -137,6 +153,41 @@ describe("review_open", () => {
     await expect(rpc("review_open")).rejects.toThrow("нет изменений");
     expect(forks).toHaveLength(0);
     expect((await rpc("review_get")).review).toBeNull();
+  });
+
+  it("lists a file whose patch has no lines without explaining it", async () => {
+    const { rpc, forks } = await setup({
+      files: [{ path: "src/a.php" }, { path: "renamed.php", patch: "rename from old.php\nrename to renamed.php\n" }],
+    });
+    const { review } = await rpc("review_open");
+    expect(review.files[1]).toMatchObject({ path: "renamed.php", skipped: "no_lines", patch: null });
+    expect((forks[0].input as { text: string }[])[0].text).not.toContain("renamed.php");
+  });
+
+  it("rejects a thread that is still running", async () => {
+    const { rpc, forks } = await setup({ threadStatus: "active" });
+    await expect(rpc("review_open")).rejects.toThrow("ещё работает");
+    expect(forks).toHaveLength(0);
+  });
+
+  it("rejects its own fork", async () => {
+    const { rpc, forks } = await setup();
+    await rpc("review_open");
+    await expect(rpc("review_open", "fork1")).rejects.toThrow("служебный тред");
+    expect(forks).toHaveLength(1);
+  });
+
+  it("stores a failed review when the fork cannot be created", async () => {
+    const { rpc } = await setup({
+      onFork: () => {
+        throw new Error("provider is down");
+      },
+    });
+    expect((await rpc("review_open")).review).toMatchObject({
+      status: "failed",
+      error: "provider is down",
+      forkThreadId: null,
+    });
   });
 
   it("rejects a thread without an environment", async () => {
@@ -248,6 +299,41 @@ describe("fork completion", () => {
     expect((await context.rpc("review_get")).review.warning).toContain("изменилось во время генерации");
   });
 
+  it("ignores a second idle and the events of a replaced fork", async () => {
+    const context = await generated();
+    await idle(context);
+    await context.rpc("review_regenerate");
+    await context.tool("explainer_submit", { file: "F1", blocks: [{ from: 2, to: 4, comment: "x" }] }, "fork2");
+    await idle(context, "fork1");
+    expect((await context.rpc("review_get")).review).toMatchObject({ status: "generating", forkThreadId: "fork2" });
+    expect(context.archived).toEqual(["fork1"]);
+  });
+
+  it("fails a review whose fork was archived or deleted before it finished", async () => {
+    for (const event of ["thread.archived", "thread.deleted"] as const) {
+      const context = await generated();
+      await context.harness.emitThreadEvent(event, { thread: makeThreadResponse({ id: "fork1" }) });
+      expect((await context.rpc("review_get")).review).toMatchObject({
+        status: "failed",
+        error: "Форк удалён до завершения.",
+      });
+    }
+  });
+
+  it("fails a generation interrupted by a plugin restart and archives its fork", async () => {
+    const context = await generated();
+    // The reloaded host replaces the harness; storage and sdk stubs carry over.
+    const { harness } = await context.reload();
+    const rpc = async (method: string) => (await harness.callRpc(method, { threadId: "t1" })) as { review: Review };
+    expect((await rpc("review_get")).review).toMatchObject({
+      status: "failed",
+      error: "Генерация прервана перезапуском плагина.",
+    });
+    expect(context.archived).toEqual(["fork1"]);
+    // The way out: regeneration is no longer blocked.
+    expect((await rpc("review_regenerate")).review).toMatchObject({ status: "generating", forkThreadId: "fork2" });
+  });
+
   it("ignores the idle of an unrelated thread", async () => {
     const context = await generated();
     await idle(context, "someone-else");
@@ -280,10 +366,20 @@ describe("staleness and regeneration", () => {
     expect(review).toMatchObject({ status: "generating", forkThreadId: "fork2", notes: [] });
   });
 
-  it("drops the review when its thread is deleted", async () => {
+  it("drops the review and archives a running fork when its thread is deleted", async () => {
     const context = await setup();
     await context.rpc("review_open");
     await context.harness.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: "t1" }) });
     expect((await context.rpc("review_get")).review).toBeNull();
+    expect(context.archived).toEqual(["fork1"]);
+  });
+
+  it("stores nothing and archives the fork when the thread is deleted while it is being forked", async () => {
+    const context = await setup();
+    context.gitState.onFork = () =>
+      context.harness.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: "t1" }) }).then(() => {});
+    await expect(context.rpc("review_open")).rejects.toThrow("Тред удалён");
+    expect((await context.rpc("review_get")).review).toBeNull();
+    expect(context.archived).toEqual(["fork1"]);
   });
 });
