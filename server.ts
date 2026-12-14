@@ -1,6 +1,6 @@
 // Explainer backend: snapshots a thread's diff, has a hidden fork of that
 // thread explain it file by file, and stores the result. See SPEC.md.
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   MAX_BLOCKS_PER_FILE,
@@ -18,8 +18,11 @@ import { buildPrompt, checkBlocks, fingerprint } from "./lib/review";
 const GIT = "bb--git";
 /** The Git plugin's cap on keys per `patches` call. */
 const PATCH_BATCH = 50;
-/** Thread metadata key that selects the fork's tools; authorization uses the stored fork id. */
-const FORK_MARK = "explainerFork";
+
+const blocksSchema = z
+  .array(z.object({ from: z.number().int(), to: z.number().int(), comment: z.string().max(MAX_COMMENT_LENGTH) }))
+  .min(1)
+  .max(MAX_BLOCKS_PER_FILE);
 
 const unavailable = z.object({ outcome: z.enum(["not_applicable", "unavailable", "failed"]) }).loose();
 const workspaceStatusOutput = z.union([
@@ -197,7 +200,6 @@ export default async function plugin(bb: BbPluginApi) {
         environment: { type: "reuse", environmentId },
         visibility: "hidden",
         title: "Explainer",
-        pluginMetadata: { [FORK_MARK]: true },
         input: [{ type: "text", text: buildPrompt(snap.files), mentions: [] }],
       });
       if (!byThread(threadId)) {
@@ -277,67 +279,71 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   /** The generating review whose fork is the calling thread, with the named file. */
-  function forkFile(
-    threadId: string | undefined,
-    fileId: string,
-  ): { error: string } | { review: Review; file: ReviewFile } {
+  function forkFile(threadId: string | undefined, fileId: string): { review: Review; file: ReviewFile } {
     const review = threadId ? byFork(threadId) : null;
     if (!review || review.status !== "generating") {
-      return { error: "This tool works only in the Explainer fork while it is generating." };
+      throw new PluginCliError("This command works only in the Explainer fork while it is generating.");
     }
     const file = review.files.find((candidate) => candidate.id === fileId);
-    if (!file) return { error: `Unknown file id ${fileId}.` };
+    if (!file) throw new PluginCliError(`Unknown file id ${fileId}.`);
     return { review, file };
   }
-  const toolError = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
 
-  bb.agents.registerTool({
-    name: "explainer_read",
-    description: "Explainer fork only: read one changed file's diff with numbered lines.",
-    presentation: { label: { pending: "Reading diff", completed: "Read diff" } },
-    parameters: z.object({ file: z.string().min(1) }),
-    async execute({ file: fileId }, { threadId }) {
-      const found = forkFile(threadId, fileId);
-      if ("error" in found) return toolError(found.error);
-      if (found.file.patch === null) return toolError(`${fileId} has no diff to explain.`);
-      return `${found.file.path}\n${numberPatch(found.file.patch)}`;
-    },
-  });
+  const filePositional = [{ name: "file", description: "File id from the task, e.g. F1", required: true }] as const;
 
-  bb.agents.registerTool({
-    name: "explainer_submit",
-    description: "Explainer fork only: submit the explanation blocks of one changed file.",
-    presentation: { label: { pending: "Submitting explanation", completed: "Submitted explanation" } },
-    parameters: z.object({
-      file: z.string().min(1),
-      blocks: z
-        .array(
-          z.object({
-            from: z.number().int(),
-            to: z.number().int(),
-            comment: z.string().max(MAX_COMMENT_LENGTH),
-          }),
-        )
-        .min(1)
-        .max(MAX_BLOCKS_PER_FILE),
+  // The fork talks to the plugin through the CLI, not agent tools: a forked
+  // provider session can keep its source's tool set (Codex does).
+  bb.cli.register(
+    defineCli({
+      name: "explainer",
+      summary: "Read and explain a thread's diff (used by the Explainer fork)",
+      commands: {
+        read: cliCommand({
+          summary: "Print one changed file's diff with numbered lines",
+          positionals: filePositional,
+          run({ positionals }, { threadId }) {
+            const { file } = forkFile(threadId, positionals.file);
+            if (file.patch === null) throw new PluginCliError(`${file.id} has no diff to explain.`);
+            return { exitCode: 0, stdout: `${file.path}\n${numberPatch(file.patch)}\n` };
+          },
+        }),
+        submit: cliCommand({
+          summary: "Store the explanation blocks of one changed file",
+          positionals: filePositional,
+          options: {
+            blocks: {
+              type: "string",
+              required: true,
+              stdin: true,
+              placeholder: "json",
+              description: 'JSON array of {"from": n, "to": n, "comment": "..."}; pass it on stdin with --blocks-stdin',
+            },
+          },
+          run({ positionals, options }, { threadId }) {
+            const { review, file } = forkFile(threadId, positionals.file);
+            let json: unknown;
+            try {
+              json = JSON.parse(options.blocks);
+            } catch {
+              throw new PluginCliError("--blocks is not valid JSON.");
+            }
+            const blocks = blocksSchema.safeParse(json);
+            if (!blocks.success) {
+              throw new PluginCliError(`--blocks: ${blocks.error.issues[0]?.message ?? "invalid"}`, {
+                hint: 'Expected a JSON array of {"from": n, "to": n, "comment": "..."}.',
+              });
+            }
+            const checked = checkBlocks(file, blocks.data);
+            if ("error" in checked) throw new PluginCliError(checked.error);
+            // A repeated submission of a file replaces its earlier blocks.
+            review.notes = [...review.notes.filter((note) => note.file !== file.id), ...checked.notes];
+            save(review);
+            return { exitCode: 0, stdout: `Saved ${checked.notes.length} block(s) for ${file.id}.\n` };
+          },
+        }),
+      },
     }),
-    async execute({ file: fileId, blocks }, { threadId }) {
-      const found = forkFile(threadId, fileId);
-      if ("error" in found) return toolError(found.error);
-      const checked = checkBlocks(found.file, blocks);
-      if ("error" in checked) return toolError(checked.error);
-      // A repeated submission of a file replaces its earlier blocks.
-      const { review } = found;
-      review.notes = [...review.notes.filter((note) => note.file !== fileId), ...checked.notes];
-      save(review);
-      return `Saved ${checked.notes.length} block(s) for ${fileId}.`;
-    },
-  });
-
-  bb.agents.configure((context) => ({
-    tools: context.pluginMetadata[FORK_MARK] === true ? ["explainer_read", "explainer_submit"] : [],
-    skills: [],
-  }));
+  );
 
   bb.rpc.register(rpcContract, {
     async review_get({ threadId }) {

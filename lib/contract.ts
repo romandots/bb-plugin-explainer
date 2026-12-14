@@ -18,7 +18,7 @@ export const reviewFileSchema = z.object({
 export type ReviewFile = z.infer<typeof reviewFileSchema>;
 
 export const MAX_COMMENT_LENGTH = 2000;
-/** No file needs more blocks than this; bounds what one tool call can store. */
+/** No file needs more blocks than this; bounds what one submission can store. */
 export const MAX_BLOCKS_PER_FILE = 500;
 
 /** One explanation: numbered patch lines `from..to` of one file. */
