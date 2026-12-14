@@ -27,8 +27,10 @@ so Review may sit in that button's menu.
 
 1. Opening the tab snapshots the diff through the bundled Git plugin.
 2. The plugin forks the thread, hidden, into the same environment. The fork
-   gets a table of contents and two tools: `explainer_read` returns one file's
-   diff with numbered lines, `explainer_submit` stores that file's blocks.
+   gets a table of contents and runs two CLI commands: `bb explainer read`
+   prints one file's diff with numbered lines, `bb explainer submit` stores
+   that file's blocks. Commands, not agent tools, so it works on every
+   provider: a forked Codex session keeps its source thread's tool set.
 3. Explanations appear in the tab file by file. When the fork finishes, it is
    archived.
 

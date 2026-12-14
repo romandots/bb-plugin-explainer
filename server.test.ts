@@ -94,10 +94,15 @@ async function setup(overrides: Partial<GitState> = {}) {
   const reload = () => harness.lifecycle.reload(plugin);
   const rpc = async (method: string, threadId = "t1") =>
     (await harness.callRpc(method, { threadId })) as { review: Review; fresh?: boolean };
-  const tool = (name: string, input: unknown, threadId: string) =>
-    harness.callAgentTool(name, input, { threadId });
-  const text = (result: Awaited<ReturnType<typeof tool>>) =>
-    typeof result === "string" ? result : result.content.map((part) => ("text" in part ? part.text : "")).join("");
+  /** Runs the fork's CLI command for a former tool name. */
+  const tool = (name: string, input: { file: string; blocks?: unknown }, threadId: string) =>
+    harness.runCli(
+      name === "explainer_read"
+        ? ["read", input.file]
+        : ["submit", input.file, "--blocks", typeof input.blocks === "string" ? input.blocks : JSON.stringify(input.blocks)],
+      { threadId },
+    );
+  const text = (result: Awaited<ReturnType<typeof tool>>) => result.stdout + result.stderr;
   return { harness, gitState, forks, archived, gitCalls, rpc, tool, text, reload };
 }
 
@@ -118,7 +123,6 @@ describe("review_open", () => {
       sourceThreadId: "t1",
       visibility: "hidden",
       environment: { type: "reuse", environmentId: "env1" },
-      pluginMetadata: { explainerFork: true },
     });
     const prompt = (forks[0].input as { text: string }[])[0].text;
     expect(prompt).toContain('F1  "src/a.php"');
@@ -196,7 +200,7 @@ describe("review_open", () => {
   });
 });
 
-describe("fork tools", () => {
+describe("fork commands", () => {
   it("serve only the review's own fork", async () => {
     const { rpc, tool, text } = await setup();
     await rpc("review_open");
@@ -216,7 +220,7 @@ describe("fork tools", () => {
     const { rpc, tool, text } = await setup();
     await rpc("review_open");
     expect(text(await tool("explainer_read", { file: "F1" }, "fork1"))).toBe(
-      "src/a.php\n@@ -1,3 +1,4 @@\n1 | keep\n2 |-old\n3 |+new\n4 |+more\n5 | tail",
+      "src/a.php\n@@ -1,3 +1,4 @@\n1 | keep\n2 |-old\n3 |+new\n4 |+more\n5 | tail\n",
     );
     expect(text(await tool("explainer_read", { file: "F2" }, "fork1"))).toContain("no diff");
     expect(text(await tool("explainer_read", { file: "F9" }, "fork1"))).toContain("Unknown file id");
@@ -240,14 +244,21 @@ describe("fork tools", () => {
     expect((await rpc("review_get")).review.notes).toHaveLength(1);
   });
 
-  it("are offered only to threads carrying the fork mark", async () => {
+  it("refuse blocks that are not a JSON array of blocks", async () => {
+    const { rpc, tool, text } = await setup();
+    await rpc("review_open");
+    const broken = await tool("explainer_submit", { file: "F1", blocks: "[{" }, "fork1");
+    expect(broken.exitCode).toBe(1);
+    expect(text(broken)).toContain("not valid JSON");
+    const shapeless = await tool("explainer_submit", { file: "F1", blocks: [{ from: 2 }] }, "fork1");
+    expect(shapeless.exitCode).toBe(1);
+    expect((await rpc("review_get")).review.notes).toEqual([]);
+  });
+
+  it("are not agent tools: a forked session may keep its source's tool set", async () => {
     const { harness } = await setup();
-    const names = async (pluginMetadata: Record<string, boolean>) =>
-      (await harness.resolveAgentConfiguration(makePluginAgentConfigurationContext({ pluginMetadata }))).tools.map(
-        (entry) => entry.name,
-      );
-    expect(await names({})).toEqual([]);
-    expect(await names({ explainerFork: true })).toEqual(["explainer_read", "explainer_submit"]);
+    const configuration = await harness.resolveAgentConfiguration(makePluginAgentConfigurationContext({}));
+    expect(configuration.tools).toEqual([]);
   });
 });
 
