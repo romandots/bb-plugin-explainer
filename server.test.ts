@@ -10,7 +10,6 @@ import plugin from "./server";
 const PATCH = "@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n tail\n";
 
 interface GitState {
-  status: unknown;
   revision: string;
   files: { path: string; binary?: boolean; loadMode?: string; patch?: string }[];
   /** Runs inside threads.fork, before it returns. */
@@ -20,10 +19,6 @@ interface GitState {
 
 async function setup(overrides: Partial<GitState> = {}) {
   const gitState: GitState = {
-    status: {
-      outcome: "available",
-      workspace: { branch: { defaultBranch: "main" }, mergeBase: { mergeBaseBranch: "develop" } },
-    },
     revision: "r1",
     files: [{ path: "src/a.php" }, { path: "logo.png", binary: true }],
     ...overrides,
@@ -54,7 +49,6 @@ async function setup(overrides: Partial<GitState> = {}) {
       plugins: {
         callRpc: async ({ method, input }: { method: string; input: Record<string, unknown> }) => {
           gitCalls.push({ method, input });
-          if (method === "workspaceStatus") return gitState.status;
           if (method === "files") {
             return {
               outcome: "available",
@@ -107,12 +101,12 @@ async function setup(overrides: Partial<GitState> = {}) {
 }
 
 describe("review_open", () => {
-  it("snapshots the diff against the merge base and forks the thread hidden in its environment", async () => {
+  it("snapshots the uncommitted diff and forks the thread hidden in its environment", async () => {
     const { rpc, forks, gitCalls } = await setup();
     const { review } = await rpc("review_open");
 
     expect(review.status).toBe("generating");
-    expect(review.target).toEqual({ type: "all", mergeBaseBranch: "develop" });
+    expect(gitCalls.find((call) => call.method === "files")?.input.target).toEqual({ type: "uncommitted" });
     expect(review.forkThreadId).toBe("fork1");
     expect(review.files).toEqual([
       { id: "F1", path: "src/a.php", additions: 2, deletions: 1, skipped: null, patch: PATCH },
@@ -143,13 +137,6 @@ describe("review_open", () => {
     const { rpc, forks } = await setup();
     await Promise.all([rpc("review_open"), rpc("review_open")]);
     expect(forks).toHaveLength(1);
-  });
-
-  it("reads uncommitted changes where the folder itself is not a repository", async () => {
-    const { rpc } = await setup({
-      status: { outcome: "not_applicable", reason: "non_git_environment", message: "no git" },
-    });
-    expect((await rpc("review_open")).review.target).toEqual({ type: "uncommitted" });
   });
 
   it("rejects a thread with nothing to explain and stores nothing", async () => {

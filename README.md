@@ -41,10 +41,10 @@ explanations always match the diff on screen.
 
 ### Which diff
 
-- The thread's folder is a git repository: everything against the
-  environment's merge base branch, committed and uncommitted together.
-- The folder only contains repositories: their uncommitted changes. The Git
-  plugin offers no branch comparison there.
+Uncommitted changes only, in the thread's folder and in repositories inside
+it. Commits are not compared with a base branch: the environment's base can
+differ from the branch the work started from, and the review would then show
+changes the thread never made. Open Review before committing.
 
 Binary files, files too large for the Git plugin, truncated patches and
 changes without lines (a rename, a mode change) are listed without a diff and

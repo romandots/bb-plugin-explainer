@@ -27,7 +27,6 @@ const git = defineRpcContract({
         workspace: z
           .object({
             workingTree: z.object({ fileCount: z.number() }),
-            mergeBase: z.object({ insertions: z.number(), deletions: z.number() }).nullable(),
           })
           .optional(),
       }),
@@ -39,7 +38,7 @@ const git = defineRpcContract({
   },
 });
 
-/** Ids of the environments that hold code changes, in the folder or in repositories inside it. */
+/** Ids of the environments that hold uncommitted changes, in the folder or in repositories inside it. */
 function useChangedEnvironments(environmentIds: readonly string[]): ReadonlySet<string> {
   // Callers pass a new array on every render; the joined ids keep the keys stable.
   const joined = [...new Set(environmentIds)].sort().join("\n");
@@ -63,10 +62,8 @@ function useChangedEnvironments(environmentIds: readonly string[]): ReadonlySet<
     const changed = new Set<string>();
     for (const id of keys) {
       const workspace = status.data?.[id]?.workspace;
-      const base = workspace?.mergeBase;
       if (
         (workspace && workspace.workingTree.fileCount > 0) ||
-        (base && base.insertions + base.deletions > 0) ||
         (nested.data?.[id]?.repos?.length ?? 0) > 0
       ) {
         changed.add(id);

@@ -8,7 +8,6 @@ import {
   reviewSchema,
   reviewTag,
   rpcContract,
-  type DiffTarget,
   type Review,
   type ReviewFile,
 } from "./lib/contract";
@@ -18,6 +17,8 @@ import { buildPrompt, checkBlocks, fingerprint } from "./lib/review";
 const GIT = "bb--git";
 /** The Git plugin's cap on keys per `patches` call. */
 const PATCH_BATCH = 50;
+/** Only what is not committed yet: a base branch can drag in work the thread never did. */
+const TARGET = { type: "uncommitted" } as const;
 
 const blocksSchema = z
   .array(z.object({ from: z.number().int(), to: z.number().int(), comment: z.string().max(MAX_COMMENT_LENGTH) }))
@@ -25,16 +26,6 @@ const blocksSchema = z
   .max(MAX_BLOCKS_PER_FILE);
 
 const unavailable = z.object({ outcome: z.enum(["not_applicable", "unavailable", "failed"]) }).loose();
-const workspaceStatusOutput = z.union([
-  z.object({
-    outcome: z.literal("available"),
-    workspace: z.object({
-      branch: z.object({ defaultBranch: z.string() }),
-      mergeBase: z.object({ mergeBaseBranch: z.string() }).nullable(),
-    }),
-  }),
-  unavailable,
-]);
 const patchSchema = z.object({ path: z.string(), patch: z.string(), truncated: z.boolean() });
 const filesOutput = z.union([
   z.object({
@@ -99,28 +90,17 @@ export default async function plugin(bb: BbPluginApi) {
     return bb.sdk.plugins.callRpc({ pluginId: GIT, method, input, outputSchema });
   }
 
-  /** Everything the thread changed against its base; uncommitted only where the folder itself is not a repository. */
-  async function resolveTarget(environmentId: string): Promise<DiffTarget> {
-    const status = await git("workspaceStatus", { environmentId }, workspaceStatusOutput);
-    if (status.outcome === "available") {
-      const { branch, mergeBase } = status.workspace;
-      return { type: "all", mergeBaseBranch: mergeBase?.mergeBaseBranch ?? branch.defaultBranch };
-    }
-    if (status.outcome === "not_applicable") return { type: "uncommitted" };
-    throw gitFailure(status);
-  }
-
-  async function readFiles(environmentId: string, target: DiffTarget) {
-    const result = await git("files", { environmentId, target, ignoreWhitespace: false }, filesOutput);
+  async function readFiles(environmentId: string) {
+    const result = await git("files", { environmentId, target: TARGET, ignoreWhitespace: false }, filesOutput);
     if (result.outcome !== "available") throw gitFailure(result);
     return result;
   }
 
-  async function snapshot(environmentId: string, target: DiffTarget) {
-    const listing = await readFiles(environmentId, target);
+  async function snapshot(environmentId: string) {
+    const listing = await readFiles(environmentId);
     const patches = new Map(listing.initialPatches.map((patch) => [patch.path, patch]));
     const keyOf = (file: { path: string; revision: string }) =>
-      JSON.stringify([environmentId, target, false, file.path, file.revision]);
+      JSON.stringify([environmentId, TARGET, false, file.path, file.revision]);
     const missing = listing.files.filter(
       (file) => !file.binary && file.loadMode !== "too_large" && !patches.has(file.path),
     );
@@ -175,8 +155,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (thread.status !== "idle") throw new Error("Тред ещё работает: дождитесь конца хода.");
     if (!thread.environmentId) throw new Error("У треда нет окружения с кодом.");
     const environmentId = thread.environmentId;
-    const target = await resolveTarget(environmentId);
-    const snap = await snapshot(environmentId, target);
+    const snap = await snapshot(environmentId);
     if (!snap.files.some((file) => file.skipped === null)) {
       throw new Error("В треде нет изменений, которые можно объяснить.");
     }
@@ -185,7 +164,6 @@ export default async function plugin(bb: BbPluginApi) {
       environmentId,
       status: "generating",
       createdAt: Date.now(),
-      target,
       fingerprint: snap.fingerprint,
       files: snap.files,
       notes: [],
@@ -244,7 +222,7 @@ export default async function plugin(bb: BbPluginApi) {
     save(review);
     // The fork cannot be made read-only, so check that it left the code alone.
     try {
-      const listing = await readFiles(review.environmentId, review.target);
+      const listing = await readFiles(review.environmentId);
       const current = byThread(review.threadId);
       if (current?.forkThreadId === forkThreadId && fingerprint(listing.files) !== review.fingerprint) {
         save({ ...current, warning: "Рабочее дерево изменилось во время генерации." });
@@ -360,7 +338,7 @@ export default async function plugin(bb: BbPluginApi) {
     async review_fresh({ threadId }) {
       const review = byThread(threadId);
       if (!review) return { fresh: true };
-      const listing = await readFiles(review.environmentId, review.target);
+      const listing = await readFiles(review.environmentId);
       return { fresh: fingerprint(listing.files) === review.fingerprint };
     },
   });
