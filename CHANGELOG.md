@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] — 2026-12-15
+
+### Changed
+
+- Review shows uncommitted changes only. Comparing with the environment's base
+  branch pulled in unrelated commits when the work had branched from another
+  branch. The Review action appears only while there are uncommitted changes.
+
 ## [0.1.1] — 2026-12-14
 
 ### Fixed

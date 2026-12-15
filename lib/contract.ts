@@ -30,18 +30,11 @@ export const noteSchema = z.object({
 });
 export type Note = z.infer<typeof noteSchema>;
 
-export const diffTargetSchema = z.union([
-  z.object({ type: z.literal("uncommitted") }),
-  z.object({ type: z.literal("all"), mergeBaseBranch: z.string() }),
-]);
-export type DiffTarget = z.infer<typeof diffTargetSchema>;
-
 export const reviewSchema = z.object({
   threadId: z.string(),
   environmentId: z.string(),
   status: z.enum(["generating", "ready", "failed"]),
   createdAt: z.number(),
-  target: diffTargetSchema,
   fingerprint: z.string(),
   files: z.array(reviewFileSchema),
   notes: z.array(noteSchema),
